@@ -13,6 +13,7 @@ import { startLanguage, translate, useLanguageStore } from "@/lib/i18n";
 import { startTheme } from "@/lib/theme";
 import { BackupDialog, EditorDialog, SiteDialog, type ManagerDialog, type OpenManagerDialog } from "./dialogs";
 import { CooldownSettings } from "./settings";
+import { ExperimentalSettings } from "./experimental-settings";
 import { RulesList } from "./sites";
 import { LanguageSettings } from "./language-settings";
 import { ThemeSettings } from "./theme-settings";
@@ -160,13 +161,14 @@ function RuleManager() {
     <LanguageSettings setFeedback={setFeedback} />
     <ThemeSettings setFeedback={setFeedback} />
     <Settings setFeedback={setFeedback} dismiss={dismiss} />
+    <ExperimentalSettings setFeedback={setFeedback} />
     <section aria-label={t("searchAndBackup")} className="flex flex-wrap items-center justify-between gap-2">
       <RuleSearch searchInput={searchInput} />
       <BackupActions openDialog={openDialog} setFeedback={setFeedback} />
     </section>
     <RulesList openDialog={openDialog} setFeedback={setFeedback} />
     <RulesLoadFeedback setFeedback={setFeedback} />
-    {dialog?.kind === "rule" && <EditorDialog action={dialog} {...dialogProps} />}
+    {(dialog?.kind === "rule" || dialog?.kind === "hide-rule") && <EditorDialog action={dialog} {...dialogProps} />}
     {dialog?.kind === "site" && <SiteDialog action={dialog} {...dialogProps} />}
     {dialog?.kind === "backup" && <BackupDialog source={dialog.source} {...dialogProps} />}
     <Toast feedback={feedback} dismiss={dismiss} />

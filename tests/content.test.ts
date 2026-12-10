@@ -24,7 +24,7 @@ const scripts = ["site-rules.js", "picker.js", "content.js"] as const;
 const contentScript = scripts.map(compileRuntimeScript).join("\n");
 const siteKey = "siteSelectors:example.com";
 
-function createElement(options: Partial<ElementState> = {}) {
+function createElement(options: Partial<ElementState> & { disabledAncestor?: boolean } = {}, descendants: Record<string, object[]> = {}) {
   const state = {
     clicks: 0,
     highlights: 0,
@@ -38,16 +38,42 @@ function createElement(options: Partial<ElementState> = {}) {
     ...options
   };
 
+  let priority = "";
+  let inlineDisplay = "";
   return {
     state,
+    style: {
+      getPropertyValue() { return inlineDisplay; },
+      getPropertyPriority() { return priority; },
+      setProperty(_key: string, value: string, nextPriority = "") {
+        inlineDisplay = value;
+        priority = nextPriority;
+        state.display = value;
+      },
+      removeProperty() {
+        inlineDisplay = "";
+        priority = "";
+        state.display = options.display ?? "block";
+      }
+    },
+    querySelectorAll(selector: string) { return descendants[selector] ?? []; },
     get isConnected() {
       return state.connected;
     },
-    matches() {
-      return state.disabled;
+    matches(selector: string) {
+      return selector.includes(":disabled") && state.disabled;
+    },
+    closest(selector: string) {
+      return selector.includes(":disabled") && (state.disabled || options.disabledAncestor) ? this : null;
     },
     getBoundingClientRect() {
       return { width: state.width, height: state.height };
+    },
+    getClientRects() {
+      return [{ left: 0, top: 0, right: state.width, bottom: state.height }];
+    },
+    contains(node: unknown) {
+      return node === this;
     },
     click() {
       state.clicks += 1;
@@ -66,6 +92,7 @@ interface ContentFixture {
   url?: string;
   authorized?: boolean;
   reinject?: boolean;
+  browserClick?: { hit: ReturnType<typeof createElement>; success: boolean };
   now?: () => number;
 }
 
@@ -76,6 +103,7 @@ async function startContentScript({
   url = "https://example.com/",
   authorized = true,
   reinject = false,
+  browserClick,
   now = Date.now
 }: ContentFixture) {
   const runtimeListeners: RuntimeListener[] = [];
@@ -106,7 +134,10 @@ async function startContentScript({
   }
 
   const document = {
-    documentElement: {},
+    documentElement: { clientWidth: 800, clientHeight: 600 },
+    visibilityState: "visible",
+    addEventListener() {},
+    elementFromPoint: () => browserClick?.hit ?? null,
     querySelectorAll(selector: string) {
       if (invalidSelectors.includes(selector)) {
         throw new Error(`Invalid selector: ${selector}`);
@@ -142,7 +173,9 @@ async function startContentScript({
       runtime: {
         sendMessage(message: typeof messages[number]) {
           messages.push(message);
+          return Promise.resolve(message.type === "browser-click" ? { ok: browserClick?.success } : undefined);
         },
+        getManifest: () => ({ permissions: browserClick ? ["debugger"] : [] }),
         onMessage: {
           addListener(listener: RuntimeListener) {
             runtimeListeners.push(listener);
@@ -154,7 +187,7 @@ async function startContentScript({
           get() {
             const address = new URL(url);
             const patterns = authorized ? [`${address.protocol}//${address.hostname}/*`] : [];
-            return Promise.resolve({ authorizedSitePatterns: patterns });
+            return Promise.resolve({ authorizedSitePatterns: patterns, experimentalBrowserClick: Boolean(browserClick) });
           }
         },
         sync: {
@@ -211,6 +244,31 @@ function toPlainObject(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value));
 }
 
+test("experimental mode counts only successful browser clicks and never falls back to script", async () => {
+  const target = createElement();
+  const browserClick = { hit: target, success: false };
+  let time = 10_000;
+  const app = await startContentScript({
+    config: { enabled: true, [siteKey]: [".ad-close"], cooldown: 1000 },
+    elementsBySelector: { ".ad-close": [target] },
+    browserClick,
+    now: () => time
+  });
+
+  assert.deepEqual(app.messages.map(({ type }) => type), ["browser-click"]);
+  assert.equal(target.state.clicks, 0);
+  assert.equal(sendMessage(app.runtimeListeners[0], { type: "get-status" }).totalClicks, 0);
+
+  time += 1000;
+  browserClick.success = true;
+  app.observer.notify("attributes");
+  app.runScheduledScans();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(app.messages.map(({ type }) => type), ["browser-click", "browser-click", "click-record"]);
+  assert.equal(sendMessage(app.runtimeListeners[0], { type: "get-status" }).totalClicks, 1);
+  assert.equal(target.state.clicks, 0);
+});
+
 test("clicks visible matching elements after the configuration loads", async () => {
   const closeButton = createElement();
   const app = await startContentScript({
@@ -229,6 +287,85 @@ test("clicks visible matching elements after the configuration loads", async () 
     totalClicks: 1,
     ruleIds: ["selector:.ad-close"]
   });
+});
+
+test("clicks a unique real button within a matched wrapper and waits for the button to appear", async () => {
+  const button = createElement({ display: "none" });
+  const wrapper = createElement({}, { button: [button] });
+  const selector = '[id="skip-button:v"]';
+  const app = await startContentScript({
+    config: { enabled: true, [siteKey]: [selector] },
+    elementsBySelector: { [selector]: [wrapper] }
+  });
+  assert.equal(button.state.clicks, 0);
+  assert.equal(wrapper.state.clicks, 0);
+
+  button.state.display = "block";
+  app.observer.notify("attributes");
+  app.runScheduledScans();
+  assert.equal(button.state.clicks, 1);
+  assert.equal(wrapper.state.clicks, 0);
+  assert.equal(app.messages.filter((message) => message.type === "click-record").length, 1);
+});
+
+test("matches a child element without activating a disabled enclosing control", async () => {
+  const nested = createElement();
+  const blocked = createElement({ disabledAncestor: true });
+  const app = await startContentScript({
+    config: { enabled: true, [siteKey]: ["button > .label", "button > .blocked"] },
+    elementsBySelector: { "button > .label": [nested], "button > .blocked": [blocked] }
+  });
+  assert.equal(nested.state.clicks, 1);
+  assert.equal(blocked.state.clicks, 0);
+  assert.equal(sendMessage(app.runtimeListeners[0], {
+    type: "test-rule", hostname: "example.com", selector: "button > .blocked"
+  }).status, "disabled");
+});
+
+test("hides a single element and only the cards with the selected marker text, even with clicking off", async () => {
+  const adMarker = { textContent: " Ad  " };
+  const regularMarker = { textContent: "Featured" };
+  const adCard = createElement({}, { ".label": [adMarker] });
+  const regularCard = createElement({}, { ".label": [regularMarker] });
+  const popup = createElement();
+  popup.style.setProperty("display", "grid", "important");
+  const rulesKey = "siteHideRules:example.com";
+  const direct = { id: "popup", selector: "#notice", name: "", paused: false };
+  const conditional = {
+    id: "ad", selector: ".card", name: "Ad card", paused: false,
+    contains: { selector: ".label", text: "Ad" }
+  };
+  const cards = [adCard, regularCard];
+  const app = await startContentScript({
+    config: { enabled: false, [rulesKey]: [direct, conditional] },
+    elementsBySelector: { "#notice": [popup], ".card": cards }
+  });
+
+  assert.equal(popup.state.display, "none");
+  assert.equal(adCard.state.display, "none");
+  assert.equal(regularCard.state.display, "block");
+  assert.equal(app.messages.some((message) => message.type === "click-record"), false);
+
+  const newCard = createElement({}, { ".label": [{ textContent: "Ad" }] });
+  cards.push(newCard);
+  adMarker.textContent = "Featured";
+  regularMarker.textContent = "Ad";
+  app.observer.notify("characterData");
+  app.runScheduledScans();
+  assert.equal(adCard.state.display, "block");
+  assert.equal(regularCard.state.display, "none");
+  assert.equal(newCard.state.display, "none");
+
+  const [storageChanged] = app.storageListeners;
+  storageChanged({ [rulesKey]: { newValue: [direct, { ...conditional, paused: true }] } }, "sync");
+  assert.equal(regularCard.state.display, "block");
+  assert.equal(newCard.state.display, "block");
+  assert.equal(popup.state.display, "none");
+
+  storageChanged({ hideEnabled: { newValue: false } }, "sync");
+  assert.equal(popup.state.display, "grid");
+  assert.equal(popup.style.getPropertyPriority(), "important");
+  assert.equal(app.observer.options, undefined);
 });
 
 test("scans when an existing matching element becomes visible after an attribute change", async () => {
